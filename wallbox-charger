@@ -1,0 +1,243 @@
+// INPUTS
+const enable = flow.get('ev_enable') === true;
+const solar = flow.get('ev_solar_only') === true;
+const batt_prio = flow.get('ev_battery_prio') === true;
+const cable = flow.get('cable_connected') === true;
+
+const grid = Number(flow.get('grid_power') || 0);
+const soc = Number(flow.get('battery_soc') || 100);
+
+const b1 = (flow.get('battery1_status') || '').toLowerCase();
+const b2 = (flow.get('battery2_status') || '').toLowerCase();
+
+const timer_active = flow.get('timer_active') === true;
+
+const wallbox_locked = flow.get('wallbox_locked') === true;
+const wallbox_enable = flow.get('wallbox_enable') === true;
+const wallbox_power = Number(flow.get('wallbox_charging_power') || 0);
+const wallbox_current = Number(flow.get('actual_wallbox_current') || 0);
+const wallbox_status = (flow.get('wallbox_status') || '').toString();
+
+const b1_charge = Number(flow.get('battery1_charge_power') || 0);
+const b2_charge = Number(flow.get('battery2_charge_power') || 0);
+const batt_charge_total = b1_charge + b2_charge;
+
+// battery discharge detectie
+const battery_discharge = (b1 === 'ontladen' || b2 === 'ontladen');
+
+// CONSTANTS
+const EV_MIN = 1400;
+const SOC_MIN = 12;
+const RESUME_TICKS = 12;   // 120s bij 10s tick
+const PAUSE_TICKS = 12;    // 120s bij 10s tick
+const KEEP_RUNNING_GRID_LIMIT = 100; // zolang import <= 100W, blijven laden
+
+// TIMERS
+let pause_timer = flow.get('pause_timer') || 0;
+let resume_timer = flow.get('resume_timer') || 0;
+
+// STATE
+let state = flow.get('ev_state') || 'idle';
+let now = Date.now();
+let last = flow.get('last_change') || 0;
+
+// sync interne state met echte wallbox
+const wbStatusLc = wallbox_status.toLowerCase();
+
+if (wallbox_power > 100 || wbStatusLc === "charging") {
+    state = 'charging';
+    flow.set('ev_state', 'charging');
+} else if (wallbox_enable && cable) {
+    state = 'idle';
+    flow.set('ev_state', 'idle');
+} else if (!wallbox_enable) {
+    state = 'paused';
+    flow.set('ev_state', 'paused');
+}
+
+// START CONDITIONS
+let allow_solar_start = false;
+
+if (solar) {
+    if (batt_prio) {
+        allow_solar_start = (grid < -EV_MIN) && !battery_discharge;
+    } else {
+        allow_solar_start = (grid < -EV_MIN);
+    }
+}
+
+let allow_timer = timer_active && (soc < SOC_MIN);
+let raw_should_start = enable && cable && (allow_solar_start || allow_timer);
+
+// CONTINUE CONDITIONS
+let allow_solar_continue = false;
+
+if (solar) {
+    if (batt_prio) {
+        allow_solar_continue = (grid <= KEEP_RUNNING_GRID_LIMIT) && !battery_discharge;
+    } else {
+        allow_solar_continue = (grid <= KEEP_RUNNING_GRID_LIMIT);
+    }
+}
+
+let raw_should_continue = enable && cable && (allow_solar_continue || allow_timer);
+
+// TIMERS
+if (state === 'charging') {
+    resume_timer = 0;
+
+    if (raw_should_continue) {
+        pause_timer = 0;
+    } else {
+        // pause timer pas starten als current echt al minimum is
+        if (wallbox_current <= 6.2) {
+            pause_timer += 1;
+        } else {
+            pause_timer = 0;
+        }
+    }
+} else {
+    pause_timer = 0;
+
+    if (raw_should_start) {
+        resume_timer += 1;
+    } else {
+        resume_timer = 0;
+    }
+}
+
+flow.set('resume_timer', resume_timer);
+flow.set('pause_timer', pause_timer);
+
+// READY STATES
+let start_ready = raw_should_start && (resume_timer >= RESUME_TICKS);
+let at_min_current = wallbox_current <= 6.2;
+let stop_ready = !raw_should_continue && at_min_current && (pause_timer >= PAUSE_TICKS);
+
+// INFO BLOK
+let flags = [];
+flags.push(`EV:${enable ? "ON" : "OFF"}`);
+flags.push(`Solar:${solar ? "ON" : "OFF"}`);
+flags.push(`BattPrio:${batt_prio ? "ON" : "OFF"}`);
+flags.push(`Timer:${timer_active ? "ON" : "OFF"}`);
+flags.push(`Cable:${cable ? "Plugged" : "Unplugged"}`);
+flags.push(`Grid:${Math.round(grid)}W`);
+flags.push(`SOC:${Math.round(soc * 10) / 10}%`);
+flags.push(`B1:${b1 || "-"}`);
+flags.push(`B2:${b2 || "-"}`);
+flags.push(`B1chg:${Math.round(b1_charge)}W`);
+flags.push(`B2chg:${Math.round(b2_charge)}W`);
+flags.push(`BattChgTot:${Math.round(batt_charge_total)}W`);
+flags.push(`BattDischarge:${battery_discharge ? "YES" : "NO"}`);
+flags.push(`StartNeed<-${EV_MIN}W`);
+flags.push(`KeepGrid<=${KEEP_RUNNING_GRID_LIMIT}W`);
+flags.push(`SolarStartOK:${allow_solar_start ? "YES" : "NO"}`);
+flags.push(`SolarContOK:${allow_solar_continue ? "YES" : "NO"}`);
+flags.push(`TimerOK:${allow_timer ? "YES" : "NO"}`);
+flags.push(`Resume Timer:${resume_timer}/${RESUME_TICKS}`);
+flags.push(`Pause Timer:${pause_timer}/${PAUSE_TICKS}`);
+flags.push(`AtMinCurrent:${at_min_current ? "YES" : "NO"}`);
+flags.push(`WBLock:${wallbox_locked ? "LOCKED" : "UNLOCKED"}`);
+flags.push(`WBEnable:${wallbox_enable ? "ON" : "OFF"}`);
+flags.push(`WBPower:${Math.round(wallbox_power)}W`);
+flags.push(`WBCurrent:${Math.round(wallbox_current)}A`);
+flags.push(`WBStatus:${wallbox_status || "-"}`);
+
+let reason = [];
+
+if (!enable) reason.push("EV disabled");
+if (!cable) reason.push("Cable not connected");
+
+if (solar && !allow_solar_start && state !== 'charging') {
+    if (batt_prio && battery_discharge) {
+        reason.push("Battery is discharging, solar start blocked");
+    } else {
+        reason.push(`Not enough solar to start (grid ${Math.round(grid)}W, need < -${EV_MIN}W)`);
+    }
+}
+
+if (solar && !allow_solar_continue && state === 'charging') {
+    if (batt_prio && battery_discharge) {
+        reason.push("Battery is discharging, charging should stop");
+    } else {
+        reason.push(`Not enough solar to continue (grid ${Math.round(grid)}W, need <= ${KEEP_RUNNING_GRID_LIMIT}W)`);
+    }
+}
+
+if (timer_active && !(soc < SOC_MIN)) {
+    reason.push(`Timer on but battery SoC too high (${Math.round(soc * 10) / 10}%, need < ${SOC_MIN}%)`);
+}
+
+if (!solar && !timer_active) {
+    reason.push("No start mode active");
+}
+
+if (raw_should_start && !start_ready && state !== 'charging') {
+    reason.push(`Waiting for resume timer (${resume_timer}/${RESUME_TICKS})`);
+}
+
+if (!raw_should_continue && state === 'charging' && !stop_ready) {
+    if (!at_min_current) {
+        reason.push(`Waiting until current is back to 6A (now ${Math.round(wallbox_current)}A)`);
+    } else {
+        reason.push(`Waiting for pause timer (${pause_timer}/${PAUSE_TICKS})`);
+    }
+}
+
+// SUMMARY
+let summary = `RawStart:${raw_should_start ? "YES" : "NO"} | RawCont:${raw_should_continue ? "YES" : "NO"} | StartReady:${start_ready ? "YES" : "NO"} | StopReady:${stop_ready ? "YES" : "NO"} | State:${state}`;
+
+// helper
+function setUi(msg, actionText) {
+    msg.flags = flags.join("\n");
+    msg.summary = summary;
+    msg.reason = reason.join(" | ") || "No action needed";
+    msg.resume_timer = resume_timer;
+    msg.pause_timer = pause_timer;
+    msg.dashboard = `${msg.flags}\n${actionText}: ${msg.reason}`;
+    return msg;
+}
+
+// ANTI FLIP
+if (state === 'charging' && now - last < 30000 && stop_ready) {
+    reason.push("Anti-flip: recently started");
+    msg.payload = 'noop';
+    node.status({ text: "WAIT START LOCKOUT" });
+    return setUi(msg, "NOOP");
+}
+
+if (state === 'paused' && now - last < 60000 && start_ready) {
+    reason.push("Anti-flip: recently stopped");
+    msg.payload = 'noop';
+    node.status({ text: "WAIT STOP LOCKOUT" });
+    return setUi(msg, "NOOP");
+}
+
+// START
+if (start_ready && state !== 'charging') {
+    flow.set('ev_state', 'charging');
+    flow.set('last_change', now);
+
+    msg.payload = 'start';
+    reason = [`START allowed (grid ${Math.round(grid)}W, battCharge ${Math.round(batt_charge_total)}W, soc ${Math.round(soc * 10) / 10}%)`];
+
+    node.status({ text: "START" });
+    return setUi(msg, "START");
+}
+
+// STOP
+if (stop_ready && state === 'charging') {
+    flow.set('ev_state', 'paused');
+    flow.set('last_change', now);
+
+    msg.payload = 'stop';
+    reason.push(`STOP after pause timer (${pause_timer}/${PAUSE_TICKS})`);
+
+    node.status({ text: "STOP" });
+    return setUi(msg, "STOP");
+}
+
+// NO ACTION
+msg.payload = 'noop';
+node.status({ text: "NOOP" });
+return setUi(msg, "NOOP");
